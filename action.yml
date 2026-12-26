@@ -1,0 +1,248 @@
+﻿name: 'OMG Security Supply-Chain Gate'
+description: 'Deterministic pre-CVE malware and reachable vulnerability gate for pull requests and CI pipelines (no custom scripts required).'
+author: 'OMG Security'
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  directory:
+    description: 'Project directory to scan.'
+    required: false
+    default: '.'
+  preset:
+    description: 'Policy preset: strict_malware (blocks confirmed malware and critical/KEV risks), balanced, or monitor_only.'
+    required: false
+    default: 'strict_malware'
+  api-key:
+    description: 'Optional OMG Security API key (leave empty to use the free public API at 60 req/min).'
+    required: false
+    default: ''
+  api-url:
+    description: 'OMG Security API base URL.'
+    required: false
+    default: 'https://security.getomg.dev'
+  post-pr-comment:
+    description: 'Post or update a concise summary comment on pull requests.'
+    required: false
+    default: 'true'
+  fail-on-warn:
+    description: 'Fail the check on warning-level findings in addition to blocking findings.'
+    required: false
+    default: 'false'
+  sarif-file:
+    description: 'Optional output path for SARIF 2.1.0 report (for GitHub Code Scanning).'
+    required: false
+    default: ''
+  upload-sarif:
+    description: 'Generate omg-results.sarif and upload to GitHub Code Scanning via github/codeql-action/upload-sarif@v3 (requires security-events: write permission).'
+    required: false
+    default: 'false'
+  config:
+    description: 'Optional path to a .omg-security.json policy-as-code config file (auto-detected in directory when omitted).'
+    required: false
+    default: ''
+  remediate-dry-run:
+    description: 'Include a dry-run remediation plan (upgrade/remove commands) in the CI log.'
+    required: false
+    default: 'false'
+  workspaces:
+    description: 'Auto-detect and scan each monorepo workspace independently (pnpm-workspace.yaml or package.json workspaces) while preserving the 500-package cap and fail-closed guarantee.'
+    required: false
+    default: 'false'
+
+outputs:
+  decision:
+    description: 'Final deterministic gate decision (pass, warn, block, or incomplete).'
+    value: ${{ steps.scan.outputs.decision }}
+  violations:
+    description: 'Number of blocking findings.'
+    value: ${{ steps.scan.outputs.violations }}
+  warnings:
+    description: 'Number of non-blocking warning findings.'
+    value: ${{ steps.scan.outputs.warnings }}
+  active-ignores:
+    description: 'Number of active policy ignore entries applied from .omg-security.json.'
+    value: ${{ steps.scan.outputs.active_ignores }}
+  expired-ignores:
+    description: 'Number of expired policy ignore entries (not honored, fail-closed).'
+    value: ${{ steps.scan.outputs.expired_ignores }}
+  refused-ignores:
+    description: 'Number of refused malware ignore entries (missing allow_malware_override: true).'
+    value: ${{ steps.scan.outputs.refused_ignores }}
+  error-code:
+    description: 'Standardized OMG-SCAN-* error code when the gate blocks on malware or fails closed.'
+    value: ${{ steps.scan.outputs.error_code }}
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 report when sarif-file or upload-sarif is enabled.'
+    value: ${{ steps.scan.outputs.sarif_file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run OMG Security deterministic gate
+      id: scan
+      shell: bash
+      env:
+        OMG_ACTION_PATH: ${{ github.action_path }}
+        OMG_API_KEY: ${{ inputs.api-key }}
+        OMG_INPUT_DIR: ${{ inputs.directory }}
+        OMG_PRESET: ${{ inputs.preset }}
+        OMG_API_URL: ${{ inputs.api-url }}
+        OMG_FAIL_ON_WARN: ${{ inputs.fail-on-warn }}
+        OMG_SARIF_FILE: ${{ inputs.sarif-file }}
+        OMG_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        OMG_CONFIG: ${{ inputs.config }}
+        OMG_REMEDIATE_DRY_RUN: ${{ inputs.remediate-dry-run }}
+        OMG_WORKSPACES: ${{ inputs.workspaces }}
+      run: |
+        set +e
+        SCANNER_PATH="${OMG_ACTION_PATH}/omg-scan.mjs"
+        if [ ! -f "${SCANNER_PATH}" ]; then
+          echo "decision=incomplete" >> "${GITHUB_OUTPUT}"
+          echo "violations=0" >> "${GITHUB_OUTPUT}"
+          echo "warnings=0" >> "${GITHUB_OUTPUT}"
+          echo "active_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "expired_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "refused_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "error_code=OMG-SCAN-CONFIG" >> "${GITHUB_OUTPUT}"
+          echo "exit_code=2" >> "${GITHUB_OUTPUT}"
+          echo "::error title=OMG Security (OMG-SCAN-CONFIG)::Scanner script not found at ${SCANNER_PATH}. Verify the action ref/tag includes omg-scan.mjs."
+          exit 0
+        fi
+
+        ARGS=(
+          "${OMG_INPUT_DIR}"
+          --preset "${OMG_PRESET}"
+          --api-url "${OMG_API_URL}"
+          --format=summary
+          --annotations
+          --pr-comment "${RUNNER_TEMP}/omg-pr-comment.md"
+          --json "${RUNNER_TEMP}/omg-scan-result.json"
+        )
+        if [ -n "${OMG_API_KEY}" ]; then
+          ARGS+=(--api-key "${OMG_API_KEY}")
+        fi
+        if [ -n "${OMG_CONFIG}" ]; then
+          ARGS+=(--config "${OMG_CONFIG}")
+        fi
+        if [ "${OMG_FAIL_ON_WARN}" = "true" ]; then
+          ARGS+=(--fail-on-warn)
+        fi
+        SARIF_TARGET="${OMG_SARIF_FILE}"
+        if [ "${OMG_UPLOAD_SARIF}" = "true" ] && [ -z "${SARIF_TARGET}" ]; then
+          SARIF_TARGET="omg-results.sarif"
+        fi
+        if [ -n "${SARIF_TARGET}" ]; then
+          ARGS+=(--sarif "${SARIF_TARGET}")
+        fi
+        if [ "${OMG_REMEDIATE_DRY_RUN}" = "true" ]; then
+          ARGS+=(--remediate-dry-run)
+        fi
+        if [ "${OMG_WORKSPACES}" = "true" ]; then
+          ARGS+=(--workspaces)
+        fi
+
+        node "${SCANNER_PATH}" "${ARGS[@]}"
+        EXIT_CODE=$?
+        if [ -n "${SARIF_TARGET}" ]; then
+          echo "sarif_file=${SARIF_TARGET}" >> "${GITHUB_OUTPUT}"
+        fi
+
+        if [ -f "${RUNNER_TEMP}/omg-pr-comment.md" ] && [ -n "${GITHUB_STEP_SUMMARY}" ]; then
+          cat "${RUNNER_TEMP}/omg-pr-comment.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        if [ -f "${RUNNER_TEMP}/omg-scan-result.json" ]; then
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const cfg = r.policy_config ?? {};
+            const activeIgnores = (cfg.active_ignores ?? []).length;
+            const expiredIgnores = (cfg.expired_ignores ?? []).length;
+            const refusedIgnores = (cfg.refused_ignores ?? []).length;
+            const errorCode = r.error_code ?? "";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `decision=${r.decision ?? "incomplete"}`,
+              `violations=${(r.violations ?? []).length}`,
+              `warnings=${(r.warnings ?? []).length}`,
+              `active_ignores=${activeIgnores}`,
+              `expired_ignores=${expiredIgnores}`,
+              `refused_ignores=${refusedIgnores}`,
+              `error_code=${errorCode}`,
+            ].join("\n") + "\n");
+            if (expiredIgnores > 0) {
+              console.log(`::warning title=OMG Security (OMG-SCAN-CONFIG)::${expiredIgnores} expired ignore entry(s) in ${cfg.path ?? ".omg-security.json"} were not honored (fail-closed).`);
+            }
+            if (refusedIgnores > 0) {
+              console.log(`::warning title=OMG Security (OMG-SCAN-MALWARE)::${refusedIgnores} malware ignore entry(s) refused (allow_malware_override: true required).`);
+            }
+            const workspaces = Array.isArray(r.workspaces) ? r.workspaces : [];
+            const exceeded = workspaces.filter(ws => (ws.dropped_packages ?? 0) > 0);
+            const approaching = workspaces.filter(ws => (ws.dropped_packages ?? 0) === 0 && (ws.packages_scanned ?? 0) >= 400);
+            if (exceeded.length > 0) {
+              const names = exceeded.map(ws => `${ws.path} (+${ws.dropped_packages} dropped)`).join(", ");
+              const matrixList = workspaces.map(ws => ws.path).join(", ");
+              console.log(`::error title=OMG Security (OMG-SCAN-LIMIT)::Monorepo workspace(s) exceeded the 500-package cap: ${names}. Run "node omg-scan.mjs . --dry-run-split" or "--workspaces" to split into a matrix job with workspace: [${matrixList}].`);
+            }
+            if (approaching.length > 0) {
+              const names = approaching.map(ws => `${ws.path} (${ws.packages_scanned}/500 pkgs)`).join(", ");
+              console.log(`::warning title=OMG Security (OMG-SCAN-LIMIT)::Monorepo workspace(s) approaching the 500-package cap: ${names}. Run "node omg-scan.mjs . --dry-run-split" to generate a CI matrix workflow.`);
+            }
+            if (workspaces.length === 0) {
+              const dropped = r.summary?.dropped_packages ?? 0;
+              const scanned = r.summary?.packages_scanned ?? 0;
+              if (dropped > 0) {
+                console.log(`::error title=OMG Security (OMG-SCAN-LIMIT)::Repository exceeded the 500-package cap (+${dropped} dropped). Run "node omg-scan.mjs . --dry-run-split" or enable workspaces: "true" (--workspaces).`);
+              } else if (scanned >= 400) {
+                console.log(`::warning title=OMG Security (OMG-SCAN-LIMIT)::Repository is approaching the 500-package cap (${scanned}/500 pkgs). Run "node omg-scan.mjs . --dry-run-split" to preview a CI matrix split.`);
+              }
+            }
+          ' "${RUNNER_TEMP}/omg-scan-result.json"
+        else
+          echo "decision=incomplete" >> "${GITHUB_OUTPUT}"
+          echo "violations=0" >> "${GITHUB_OUTPUT}"
+          echo "warnings=0" >> "${GITHUB_OUTPUT}"
+          echo "active_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "expired_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "refused_ignores=0" >> "${GITHUB_OUTPUT}"
+          echo "error_code=OMG-SCAN-CONFIG" >> "${GITHUB_OUTPUT}"
+          echo "::error title=OMG Security (OMG-SCAN-CONFIG)::Scan did not produce a result file. Failing closed (exit 2)."
+        fi
+        echo "exit_code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+
+    - name: Post or update pull request summary comment
+      if: ${{ always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('node:fs');
+          const path = `${process.env.RUNNER_TEMP}/omg-pr-comment.md`;
+          if (!fs.existsSync(path)) return;
+          const body = fs.readFileSync(path, 'utf8');
+          const marker = '<!-- omg-security-scan -->';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.find(c => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ always() && inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_file || 'omg-results.sarif' }}
+
+    - name: Enforce gate exit status
+      if: ${{ always() }}
+      shell: bash
+      run: exit "${{ steps.scan.outputs.exit_code || 2 }}"
