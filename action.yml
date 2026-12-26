@@ -1,5 +1,5 @@
 ﻿name: 'OMG Security Supply-Chain Gate'
-description: 'Deterministic pre-CVE malware and reachable vulnerability gate for pull requests and CI pipelines (no custom scripts required).'
+description: 'Deterministic pre-CVE malware, CISA KEV, and reachable vulnerability gate for pull requests and CI.'
 author: 'OMG Security'
 branding:
   icon: 'shield'
